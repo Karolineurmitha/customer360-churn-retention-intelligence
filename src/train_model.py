@@ -7,7 +7,12 @@ import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.pipeline import Pipeline
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import (
+    train_test_split,
+    StratifiedKFold,
+    cross_val_score
+)
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (
@@ -42,13 +47,16 @@ def prepare_data(df):
     X = df.drop(columns=["Churn"])
     y = df["Churn"].map({"No": 0, "Yes": 1})
 
-    categorical_features = X.select_dtypes(
-        include=["object"]
-    ).columns.tolist()
+    # Identify categorical and numerical columns
+    categorical_features = [
+        column for column in X.columns
+        if pd.api.types.is_string_dtype(X[column].dtype)
+    ]
 
-    numerical_features = X.select_dtypes(
-        exclude=["object"]
-    ).columns.tolist()
+    numerical_features = [
+        column for column in X.columns
+        if column not in categorical_features
+    ]
 
     preprocessor = ColumnTransformer(
         transformers=[
@@ -72,7 +80,7 @@ def evaluate_model(name, model, X_test, y_test):
     predictions = model.predict(X_test)
     probabilities = model.predict_proba(X_test)[:, 1]
 
-    print(f"\n--- {name} Results ---")
+    print(f"\n--- {name} Calibrated Results ---")
 
     print("Accuracy:", round(accuracy_score(y_test, predictions), 4))
     print("Precision:", round(precision_score(y_test, predictions), 4))
@@ -81,12 +89,16 @@ def evaluate_model(name, model, X_test, y_test):
     print("ROC-AUC:", round(roc_auc_score(y_test, probabilities), 4))
 
     print("\nClassification Report:")
-    print(classification_report(y_test, predictions))
+    print(
+        classification_report(
+            y_test,
+            predictions,
+            target_names=["Stay", "Churn"]
+        )
+    )
 
     print("Confusion Matrix:")
     print(confusion_matrix(y_test, predictions))
-
-    return roc_auc_score(y_test, probabilities)
 
 
 def main():
@@ -94,6 +106,7 @@ def main():
 
     X, y, preprocessor = prepare_data(df)
 
+    # Keep a separate test dataset for final evaluation
     X_train, X_test, y_train, y_test = train_test_split(
         X,
         y,
@@ -102,11 +115,19 @@ def main():
         stratify=y
     )
 
+    # Cross-validation configuration
+    cv = StratifiedKFold(
+        n_splits=5,
+        shuffle=True,
+        random_state=42
+    )
+
     models = {
         "Logistic Regression": LogisticRegression(
             max_iter=1000,
             class_weight="balanced"
         ),
+
         "Random Forest": RandomForestClassifier(
             n_estimators=200,
             random_state=42,
@@ -117,6 +138,11 @@ def main():
 
     results = {}
 
+    print("\n======================================")
+    print(" CUSTOMER360 - MODEL TRAINING")
+    print("======================================")
+
+    # Compare models using training data only
     for name, algorithm in models.items():
 
         pipeline = Pipeline(
@@ -126,40 +152,80 @@ def main():
             ]
         )
 
-        print(f"\nTraining {name}...")
+        print(f"\nCross-validating {name}...")
 
-        pipeline.fit(X_train, y_train)
-
-        score = evaluate_model(
-            name,
+        cv_scores = cross_val_score(
             pipeline,
-            X_test,
-            y_test
+            X_train,
+            y_train,
+            cv=cv,
+            scoring="roc_auc",
+            n_jobs=1
         )
 
+        mean_score = cv_scores.mean()
+
+        print("CV ROC-AUC scores:", cv_scores.round(4))
+        print("Mean CV ROC-AUC:", round(mean_score, 4))
+
         results[name] = {
-            "model": pipeline,
-            "roc_auc": score
+            "pipeline": pipeline,
+            "cv_roc_auc": mean_score
         }
 
+    # Select the best model using cross-validation
     best_model_name = max(
         results,
-        key=lambda name: results[name]["roc_auc"]
+        key=lambda name: results[name]["cv_roc_auc"]
     )
 
-    best_model = results[best_model_name]["model"]
+    best_pipeline = results[best_model_name]["pipeline"]
 
+    print("\nSelected model:", best_model_name)
+
+    # Calibrate predicted probabilities using sigmoid calibration
+    print("\nCalibrating selected model...")
+
+    calibrated_model = CalibratedClassifierCV(
+        estimator=best_pipeline,
+        method="sigmoid",
+        cv=cv
+    )
+
+    calibrated_model.fit(X_train, y_train)
+
+    # Evaluate only once on the separate test dataset
+    print("\n======================================")
+    print(" CUSTOMER360 - FINAL TEST EVALUATION")
+    print("======================================")
+
+    evaluate_model(
+        best_model_name,
+        calibrated_model,
+        X_test,
+        y_test
+    )
+
+    # Save calibrated model
     model_path = MODEL_DIR / "best_churn_model.joblib"
 
-    joblib.dump(best_model, model_path)
+    joblib.dump(calibrated_model, model_path)
 
-    print("\n--- Model Comparison ---")
+    print("\n======================================")
+    print(" TRAINING COMPLETED")
+    print("======================================")
+
+    print("\nModel comparison:")
 
     for name, result in results.items():
-        print(name, "ROC-AUC:", round(result["roc_auc"], 4))
+        print(
+            name,
+            "Mean CV ROC-AUC:",
+            round(result["cv_roc_auc"], 4)
+        )
 
     print("\nBest model:", best_model_name)
-    print("Model saved successfully!")
+    print("Calibrated model saved successfully!")
     print("Saved location:", model_path)
 
 
